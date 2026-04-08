@@ -2,6 +2,7 @@ mod error;
 mod extractor;
 mod markdown;
 mod normalize;
+mod pipeline;
 mod structure;
 
 fn main() {

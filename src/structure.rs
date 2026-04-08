@@ -168,6 +168,11 @@ pub fn detect_structure(pages: &[PageContent], config: &StructureConfig) -> Vec<
     let suppressed = find_running_headers_footers(pages);
 
     for page in pages {
+        // Insert page break before pages after the first
+        if page.page_num > 1 {
+            elements.push(Element::PageBreak(page.page_num));
+        }
+
         let is_first_page = page.page_num == 1;
         let lines = &page.lines;
 
