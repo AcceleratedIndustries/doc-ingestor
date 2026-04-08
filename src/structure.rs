@@ -28,12 +28,96 @@ impl Default for StructureConfig {
     }
 }
 
+/// Detect column boundaries from whitespace alignment across consecutive lines.
+/// Returns column start positions if 3+ lines share 3+ column boundaries.
+fn detect_table_columns(lines: &[&str]) -> Option<Vec<usize>> {
+    if lines.len() < 3 {
+        return None;
+    }
+
+    let mut column_starts: Vec<usize> = Vec::new();
+    column_starts.push(0);
+
+    let min_len = lines.iter().map(|l| l.len()).min().unwrap_or(0);
+
+    for pos in 1..min_len {
+        let all_aligned = lines.iter().all(|line| {
+            let bytes = line.as_bytes();
+            pos < bytes.len() && bytes[pos] != b' ' && pos > 0 && bytes[pos - 1] == b' '
+                && (pos >= 2 && bytes[pos - 2] == b' ')
+        });
+        if all_aligned {
+            column_starts.push(pos);
+        }
+    }
+
+    if column_starts.len() >= 3 {
+        Some(column_starts)
+    } else {
+        None
+    }
+}
+
+/// Split a line into cells based on column positions.
+fn split_into_cells(line: &str, columns: &[usize]) -> Vec<String> {
+    let mut cells = Vec::new();
+    for (i, &start) in columns.iter().enumerate() {
+        let end = if i + 1 < columns.len() {
+            columns[i + 1]
+        } else {
+            line.len()
+        };
+        let cell = if start < line.len() {
+            let actual_end = end.min(line.len());
+            line[start..actual_end].trim().to_string()
+        } else {
+            String::new()
+        };
+        cells.push(cell);
+    }
+    cells
+}
+
+/// Find table regions: groups of 3+ consecutive non-blank lines with aligned columns.
+/// Returns Vec<(end_index, column_positions, start_index)>.
+fn find_table_regions(lines: &[Line]) -> Vec<(usize, Vec<usize>, usize)> {
+    let mut regions = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        // Skip blank lines
+        if lines[i].text.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Collect consecutive non-blank lines
+        let start = i;
+        while i < lines.len() && !lines[i].text.trim().is_empty() {
+            i += 1;
+        }
+        let end = i;
+
+        if end - start >= 3 {
+            let text_lines: Vec<&str> = lines[start..end].iter().map(|l| l.text.as_str()).collect();
+            if let Some(columns) = detect_table_columns(&text_lines) {
+                regions.push((end, columns, start));
+            }
+        }
+    }
+
+    regions
+}
+
 pub fn detect_structure(pages: &[PageContent], config: &StructureConfig) -> Vec<Element> {
     let mut elements = Vec::new();
 
     for page in pages {
         let is_first_page = page.page_num == 1;
         let lines = &page.lines;
+
+        // Pre-detect table regions
+        let table_regions = find_table_regions(lines);
 
         let mut i = 0;
         while i < lines.len() {
@@ -46,7 +130,26 @@ pub fn detect_structure(pages: &[PageContent], config: &StructureConfig) -> Vec<
                 continue;
             }
 
-            // Check for list item first (uses raw line for indent detection)
+            // Check if this line starts a table region
+            if let Some((end, columns, _start)) = table_regions.iter().find(|(_end, _cols, start)| *start == i).map(|(end, cols, start)| (*end, cols, *start)) {
+                for j in i..end {
+                    let cells = split_into_cells(&lines[j].text, columns);
+                    elements.push(Element::TableRow(cells));
+                    if j == i {
+                        elements.push(Element::TableSeparator);
+                    }
+                }
+                i = end;
+                continue;
+            }
+
+            // Skip lines inside a table region (shouldn't happen if we jump past tables above, but safety check)
+            if table_regions.iter().any(|(end, _, start)| i > *start && i < *end) {
+                i += 1;
+                continue;
+            }
+
+            // Check for list item (uses raw line for indent)
             if let Some((indent, item_text, ordered)) = parse_list_item(&line.text) {
                 elements.push(Element::ListItem { indent, text: item_text, ordered });
                 i += 1;
@@ -287,5 +390,38 @@ mod tests {
         let elements = detect_structure(&pages, &config);
         assert_eq!(elements[0], Element::ListItem { indent: 0, text: "Top level".to_string(), ordered: false });
         assert_eq!(elements[1], Element::ListItem { indent: 1, text: "Nested item".to_string(), ordered: false });
+    }
+
+    #[test]
+    fn test_table_detection() {
+        let pages = make_pages(vec![vec![
+            "Name        Age    City",
+            "Alice       30     Seattle",
+            "Bob         25     Portland",
+            "Charlie     35     Denver",
+        ]]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        // Should detect as table rows
+        assert!(matches!(&elements[0], Element::TableRow(_)));
+        if let Element::TableRow(cells) = &elements[0] {
+            assert_eq!(cells.len(), 3);
+            assert_eq!(cells[0], "Name");
+            assert_eq!(cells[1], "Age");
+            assert_eq!(cells[2], "City");
+        }
+    }
+
+    #[test]
+    fn test_non_table_lines() {
+        // Only 2 aligned lines — below the 3-line threshold
+        let pages = make_pages(vec![vec![
+            "Name        Age",
+            "Alice       30",
+        ]]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        // Should NOT be detected as table
+        assert!(!matches!(&elements[0], Element::TableRow(_)));
     }
 }
