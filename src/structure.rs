@@ -109,8 +109,63 @@ fn find_table_regions(lines: &[Line]) -> Vec<(usize, Vec<usize>, usize)> {
     regions
 }
 
+/// Find lines that appear on 3+ consecutive pages in the first or last line positions.
+/// Returns the set of normalized strings to suppress.
+fn find_running_headers_footers(pages: &[PageContent]) -> std::collections::HashSet<String> {
+    use std::collections::HashMap;
+
+    let mut first_lines: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut last_lines: HashMap<String, Vec<u32>> = HashMap::new();
+
+    for page in pages {
+        let non_blank: Vec<&Line> = page.lines.iter().filter(|l| !l.text.trim().is_empty()).collect();
+        if let Some(first) = non_blank.first() {
+            let normalized = first.text.trim().to_string();
+            first_lines.entry(normalized).or_default().push(page.page_num);
+        }
+        if let Some(last) = non_blank.last() {
+            let normalized = last.text.trim().to_string();
+            last_lines.entry(normalized).or_default().push(page.page_num);
+        }
+    }
+
+    let mut suppressed = std::collections::HashSet::new();
+
+    let has_consecutive_run = |page_nums: &[u32]| -> bool {
+        if page_nums.len() < 3 {
+            return false;
+        }
+        let mut consecutive = 1;
+        for window in page_nums.windows(2) {
+            if window[1] == window[0] + 1 {
+                consecutive += 1;
+                if consecutive >= 3 {
+                    return true;
+                }
+            } else {
+                consecutive = 1;
+            }
+        }
+        false
+    };
+
+    for (text, pages) in first_lines {
+        if has_consecutive_run(&pages) {
+            suppressed.insert(text);
+        }
+    }
+    for (text, pages) in last_lines {
+        if has_consecutive_run(&pages) {
+            suppressed.insert(text);
+        }
+    }
+
+    suppressed
+}
+
 pub fn detect_structure(pages: &[PageContent], config: &StructureConfig) -> Vec<Element> {
     let mut elements = Vec::new();
+    let suppressed = find_running_headers_footers(pages);
 
     for page in pages {
         let is_first_page = page.page_num == 1;
@@ -126,6 +181,12 @@ pub fn detect_structure(pages: &[PageContent], config: &StructureConfig) -> Vec<
 
             if text.is_empty() {
                 elements.push(Element::BlankLine);
+                i += 1;
+                continue;
+            }
+
+            // Skip running headers/footers
+            if suppressed.contains(text) {
                 i += 1;
                 continue;
             }
@@ -423,5 +484,54 @@ mod tests {
         let elements = detect_structure(&pages, &config);
         // Should NOT be detected as table
         assert!(!matches!(&elements[0], Element::TableRow(_)));
+    }
+
+    #[test]
+    fn test_running_header_suppressed() {
+        let pages = make_pages(vec![
+            vec!["Company Report 2026", "", "Page one content."],
+            vec!["Company Report 2026", "", "Page two content."],
+            vec!["Company Report 2026", "", "Page three content."],
+        ]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        // "Company Report 2026" should be suppressed (appears on 3+ pages)
+        let has_header = elements.iter().any(|e| match e {
+            Element::Heading { text, .. } | Element::Paragraph(text) => text == "Company Report 2026",
+            _ => false,
+        });
+        assert!(!has_header, "Running header should be suppressed");
+    }
+
+    #[test]
+    fn test_running_footer_suppressed() {
+        let pages = make_pages(vec![
+            vec!["Content one.", "", "Confidential"],
+            vec!["Content two.", "", "Confidential"],
+            vec!["Content three.", "", "Confidential"],
+        ]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        let has_footer = elements.iter().any(|e| match e {
+            Element::Paragraph(text) => text == "Confidential",
+            _ => false,
+        });
+        assert!(!has_footer, "Running footer should be suppressed");
+    }
+
+    #[test]
+    fn test_non_running_header_preserved() {
+        // Only appears on 2 pages — below threshold
+        let pages = make_pages(vec![
+            vec!["Repeated Line", "", "Content."],
+            vec!["Repeated Line", "", "More content."],
+        ]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        let has_line = elements.iter().any(|e| match e {
+            Element::Heading { text, .. } | Element::Paragraph(text) => text == "Repeated Line",
+            _ => false,
+        });
+        assert!(has_line, "Line on only 2 pages should be preserved");
     }
 }
