@@ -1,5 +1,6 @@
 mod error;
 mod extractor;
+mod markdown;
 mod normalize;
 mod structure;
 
