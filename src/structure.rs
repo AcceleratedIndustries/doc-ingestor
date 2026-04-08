@@ -46,6 +46,13 @@ pub fn detect_structure(pages: &[PageContent], config: &StructureConfig) -> Vec<
                 continue;
             }
 
+            // Check for list item first (uses raw line for indent detection)
+            if let Some((indent, item_text, ordered)) = parse_list_item(&line.text) {
+                elements.push(Element::ListItem { indent, text: item_text, ordered });
+                i += 1;
+                continue;
+            }
+
             let followed_by_blank = i + 1 < lines.len() && lines[i + 1].text.trim().is_empty();
 
             if is_heading_candidate(text, followed_by_blank, config) {
@@ -67,6 +74,48 @@ pub fn detect_structure(pages: &[PageContent], config: &StructureConfig) -> Vec<
     }
 
     elements
+}
+
+/// Try to parse a line as a list item. Returns (indent_level, text, ordered) if it matches.
+fn parse_list_item(raw_line: &str) -> Option<(usize, String, bool)> {
+    let indent_chars = raw_line.len() - raw_line.trim_start().len();
+    let indent_level = indent_chars / 2; // 2 spaces per indent level
+    let trimmed = raw_line.trim_start();
+
+    // Unordered: •, -, *, –, ▪ followed by space
+    for prefix in &["\u{2022} ", "- ", "* ", "\u{2013} ", "\u{25AA} "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let text = rest.trim().to_string();
+            if !text.is_empty() {
+                return Some((indent_level, text, false));
+            }
+        }
+    }
+
+    // Ordered: "1." or "1)" or "(1)" followed by space
+    if let Some(pos) = trimmed.find(". ") {
+        if pos > 0 && pos <= 4 && trimmed[..pos].chars().all(|c| c.is_ascii_digit()) {
+            let text = trimmed[pos + 2..].trim().to_string();
+            if !text.is_empty() {
+                return Some((indent_level, text, true));
+            }
+        }
+    }
+    if let Some(pos) = trimmed.find(") ") {
+        let num_part = if trimmed.starts_with('(') {
+            &trimmed[1..pos]
+        } else {
+            &trimmed[..pos]
+        };
+        if !num_part.is_empty() && num_part.len() <= 4 && num_part.chars().all(|c| c.is_ascii_digit()) {
+            let text = trimmed[pos + 2..].trim().to_string();
+            if !text.is_empty() {
+                return Some((indent_level, text, true));
+            }
+        }
+    }
+
+    None
 }
 
 fn is_heading_candidate(text: &str, followed_by_blank: bool, config: &StructureConfig) -> bool {
@@ -194,5 +243,49 @@ mod tests {
         let config = StructureConfig::default();
         let elements = detect_structure(&pages, &config);
         assert!(matches!(&elements[0], Element::Paragraph(_)));
+    }
+
+    #[test]
+    fn test_bullet_list_dash() {
+        let pages = make_pages(vec![vec!["- First item", "- Second item"]]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        assert_eq!(elements[0], Element::ListItem { indent: 0, text: "First item".to_string(), ordered: false });
+        assert_eq!(elements[1], Element::ListItem { indent: 0, text: "Second item".to_string(), ordered: false });
+    }
+
+    #[test]
+    fn test_bullet_list_bullet_char() {
+        let pages = make_pages(vec![vec!["\u{2022} Bullet point"]]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        assert_eq!(elements[0], Element::ListItem { indent: 0, text: "Bullet point".to_string(), ordered: false });
+    }
+
+    #[test]
+    fn test_ordered_list() {
+        let pages = make_pages(vec![vec!["1. First", "2. Second", "3. Third"]]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        assert_eq!(elements[0], Element::ListItem { indent: 0, text: "First".to_string(), ordered: true });
+        assert_eq!(elements[1], Element::ListItem { indent: 0, text: "Second".to_string(), ordered: true });
+    }
+
+    #[test]
+    fn test_ordered_list_paren() {
+        let pages = make_pages(vec![vec!["1) First item", "(2) Second item"]]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        assert_eq!(elements[0], Element::ListItem { indent: 0, text: "First item".to_string(), ordered: true });
+        assert_eq!(elements[1], Element::ListItem { indent: 0, text: "Second item".to_string(), ordered: true });
+    }
+
+    #[test]
+    fn test_nested_list() {
+        let pages = make_pages(vec![vec!["- Top level", "  - Nested item"]]);
+        let config = StructureConfig::default();
+        let elements = detect_structure(&pages, &config);
+        assert_eq!(elements[0], Element::ListItem { indent: 0, text: "Top level".to_string(), ordered: false });
+        assert_eq!(elements[1], Element::ListItem { indent: 1, text: "Nested item".to_string(), ordered: false });
     }
 }
