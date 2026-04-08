@@ -23,4 +23,14 @@ pub enum IngestorError {
 
     #[error("output file already exists '{path}' (use --overwrite)")]
     OutputExists { path: PathBuf },
+
+    #[error("file too large '{path}': {size} bytes exceeds limit of {limit} bytes")]
+    FileTooLarge {
+        path: PathBuf,
+        size: u64,
+        limit: u64,
+    },
+
+    #[error("unsafe filename '{name}': contains path separators")]
+    UnsafeFilename { name: String },
 }

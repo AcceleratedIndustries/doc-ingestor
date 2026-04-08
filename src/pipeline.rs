@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use tracing::{error, info};
@@ -18,6 +19,7 @@ pub struct PipelineOptions {
     pub include_frontmatter: bool,
     pub include_page_breaks: bool,
     pub overwrite: bool,
+    pub max_file_size: u64,
     pub structure_config: StructureConfig,
 }
 
@@ -40,6 +42,7 @@ impl BatchResult {
 }
 
 /// Resolve input paths to a list of PDF files.
+/// Does not follow symlinks to prevent traversal outside intended directories.
 pub fn resolve_inputs(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
     let mut pdfs = Vec::new();
 
@@ -50,9 +53,9 @@ pub fn resolve_inputs(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
             }
         } else if path.is_dir() {
             let walker = if recursive {
-                WalkDir::new(path)
+                WalkDir::new(path).follow_links(false)
             } else {
-                WalkDir::new(path).max_depth(1)
+                WalkDir::new(path).follow_links(false).max_depth(1)
             };
             for entry in walker.into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
@@ -67,14 +70,32 @@ pub fn resolve_inputs(paths: &[PathBuf], recursive: bool) -> Vec<PathBuf> {
 }
 
 /// Determine the output path for a given PDF.
-fn output_path(pdf_path: &Path, output_dir: &Option<PathBuf>) -> PathBuf {
-    let stem = pdf_path.file_stem().unwrap_or_default();
-    let md_name = format!("{}.md", stem.to_string_lossy());
+/// Uses only the final filename component to prevent path traversal.
+fn output_path(pdf_path: &Path, output_dir: &Option<PathBuf>) -> Result<PathBuf, IngestorError> {
+    let file_name = pdf_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
 
-    match output_dir {
+    // Extract stem from the filename only (not from the full path)
+    let stem = file_name
+        .strip_suffix(".pdf")
+        .or_else(|| file_name.strip_suffix(".PDF"))
+        .unwrap_or(&file_name);
+
+    // Reject stems containing path separators
+    if stem.contains('/') || stem.contains('\\') || stem.contains('\0') {
+        return Err(IngestorError::UnsafeFilename {
+            name: stem.to_string(),
+        });
+    }
+
+    let md_name = format!("{stem}.md");
+
+    Ok(match output_dir {
         Some(dir) => dir.join(&md_name),
         None => pdf_path.with_file_name(&md_name),
-    }
+    })
 }
 
 /// Process a batch of input paths.
@@ -132,12 +153,20 @@ pub fn run_batch(paths: &[PathBuf], options: &PipelineOptions) -> BatchResult {
 
 /// Process a single PDF file.
 fn process_single(pdf_path: &Path, options: &PipelineOptions) -> Result<(), IngestorError> {
-    // Check output exists before doing expensive work
-    if !options.stdout {
-        let out = output_path(pdf_path, &options.output_dir);
-        if out.exists() && !options.overwrite {
-            return Err(IngestorError::OutputExists { path: out });
-        }
+    // Check file size before loading into memory
+    let file_size = fs::metadata(pdf_path)
+        .map_err(|e| IngestorError::TextExtraction {
+            path: pdf_path.to_path_buf(),
+            source: anyhow::anyhow!("cannot read file metadata: {e}"),
+        })?
+        .len();
+
+    if file_size > options.max_file_size {
+        return Err(IngestorError::FileTooLarge {
+            path: pdf_path.to_path_buf(),
+            size: file_size,
+            limit: options.max_file_size,
+        });
     }
 
     // Extract
@@ -147,8 +176,12 @@ fn process_single(pdf_path: &Path, options: &PipelineOptions) -> Result<(), Inge
     // Detect structure
     let elements = structure::detect_structure(&pages, &options.structure_config);
 
-    // Assemble markdown
-    let source_file = pdf_path.to_string_lossy().to_string();
+    // Assemble markdown — use filename only in frontmatter to avoid leaking full paths
+    let source_file = pdf_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     let md = markdown::assemble_markdown(
         &elements,
         &metadata,
@@ -161,11 +194,33 @@ fn process_single(pdf_path: &Path, options: &PipelineOptions) -> Result<(), Inge
     if options.stdout {
         print!("{md}");
     } else {
-        let out = output_path(pdf_path, &options.output_dir);
-        fs::write(&out, &md).map_err(|e| IngestorError::OutputWrite {
-            path: out,
-            source: e,
-        })?;
+        let out = output_path(pdf_path, &options.output_dir)?;
+        if options.overwrite {
+            fs::write(&out, &md).map_err(|e| IngestorError::OutputWrite {
+                path: out,
+                source: e,
+            })?;
+        } else {
+            // Atomic create-if-not-exists to avoid TOCTOU race
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&out)
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        IngestorError::OutputExists { path: out.clone() }
+                    } else {
+                        IngestorError::OutputWrite {
+                            path: out.clone(),
+                            source: e,
+                        }
+                    }
+                })?;
+            file.write_all(md.as_bytes()).map_err(|e| IngestorError::OutputWrite {
+                path: out,
+                source: e,
+            })?;
+        }
     }
 
     Ok(())
