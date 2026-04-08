@@ -313,16 +313,16 @@ fn is_heading_candidate(text: &str, followed_by_blank: bool, config: &StructureC
         score += 2;
     }
 
-    // Medium weight: short line (under 60 chars)
-    if len < 60 {
+    // Medium weight: short line (under 40 chars — shorter threshold reduces false positives)
+    if len < 40 {
         score += 2;
     }
 
     // Low weight: no terminal punctuation (already checked as disqualifier above, so all get this)
     score += 1;
 
-    // Threshold: need at least 3 points to qualify
-    score >= 3
+    // Threshold: need at least 4 points to qualify (ALL CAPS alone qualifies; short+blank alone does not)
+    score >= 4
 }
 
 #[cfg(test)]

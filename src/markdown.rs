@@ -72,7 +72,7 @@ pub fn assemble_markdown(
                 }
             }
             Element::BlankLine => {
-                // BlankLines are used for spacing; paragraphs/headings already add their own newlines
+                ordered_counter = 0;
             }
         }
     }

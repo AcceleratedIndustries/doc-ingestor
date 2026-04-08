@@ -24,7 +24,9 @@ pub struct PageContent {
 #[derive(Debug, Clone)]
 pub struct Line {
     pub text: String,
+    #[allow(dead_code)] // v0.2: font-aware extraction
     pub font_size: Option<f32>,
+    #[allow(dead_code)] // v0.2: font-aware extraction
     pub is_bold: Option<bool>,
 }
 
